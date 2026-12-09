@@ -1,0 +1,264 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write app source
+        run: |
+          cat > settings.gradle.kts <<'EOF_0'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "AutoCaller"
+          include(":app")
+          EOF_0
+          cat > build.gradle.kts <<'EOF_1'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_1
+          cat > gradle.properties <<'EOF_2'
+          android.useAndroidX=true
+          EOF_2
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF_3'
+          plugins { id("com.android.application"); id("org.jetbrains.kotlin.android") }
+          android {
+              namespace = "com.autocaller"
+              compileSdk = 34
+              defaultConfig { applicationId = "com.autocaller"; minSdk = 26; targetSdk = 34; versionCode = 1; versionName = "1.0" }
+              compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies { implementation("androidx.core:core-ktx:1.13.1") }
+          EOF_3
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_4'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.CALL_PHONE"/>
+              <uses-permission android:name="android.permission.READ_PHONE_STATE"/>
+              <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS"/>
+              <uses-permission android:name="android.permission.READ_CALL_LOG"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/>
+              <application android:label="Auto Caller" android:theme="@android:style/Theme.Material.Light">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".RedialService" android:exported="false" android:foregroundServiceType="dataSync"/>
+                  <receiver android:name=".AnswerReceiver" android:exported="true">
+                      <intent-filter><action android:name="android.intent.action.PHONE_STATE"/></intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          EOF_4
+          mkdir -p app/src/main/java/com/autocaller
+          cat > app/src/main/java/com/autocaller/MainActivity.kt <<'EOF_5'
+          package com.autocaller
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.os.Bundle
+          import android.text.InputType
+          import android.widget.*
+
+          class MainActivity : Activity() {
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  requestPermissions(arrayOf(
+                      Manifest.permission.CALL_PHONE, Manifest.permission.READ_PHONE_STATE,
+                      Manifest.permission.ANSWER_PHONE_CALLS, Manifest.permission.READ_CALL_LOG,
+                      Manifest.permission.POST_NOTIFICATIONS), 1)
+
+                  val prefs = getSharedPreferences("cfg", 0)
+                  val pad = (16 * resources.displayMetrics.density).toInt()
+                  val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, pad, pad, pad) }
+
+                  fun field(hint: String, def: String, type: Int) = EditText(this).apply {
+                      this.hint = hint; setText(def); inputType = type
+                  }
+                  val number = field("Number to call", "", InputType.TYPE_CLASS_PHONE)
+                  val max = field("Max attempts", "20", InputType.TYPE_CLASS_NUMBER)
+                  val gap = field("Seconds between attempts", "20", InputType.TYPE_CLASS_NUMBER)
+                  val auto = Switch(this).apply {
+                      text = "Auto-accept incoming calls"
+                      isChecked = prefs.getBoolean("autoAnswer", false)
+                      setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean("autoAnswer", on).apply() }
+                  }
+                  val start = Button(this).apply {
+                      text = "Call until answered"
+                      setOnClickListener {
+                          val n = number.text.toString().trim()
+                          if (n.isEmpty()) { number.error = "Enter a number"; return@setOnClickListener }
+                          startForegroundService(Intent(context, RedialService::class.java)
+                              .putExtra("number", n)
+                              .putExtra("max", max.text.toString().toIntOrNull() ?: 20)
+                              .putExtra("gap", gap.text.toString().toIntOrNull() ?: 20))
+                      }
+                  }
+                  val stop = Button(this).apply {
+                      text = "Stop"
+                      setOnClickListener {
+                          startService(Intent(context, RedialService::class.java).setAction("STOP"))
+                      }
+                  }
+                  listOf(number, max, gap, auto, start, stop).forEach { root.addView(it) }
+                  setContentView(root)
+              }
+          }
+          EOF_5
+          mkdir -p app/src/main/java/com/autocaller
+          cat > app/src/main/java/com/autocaller/RedialService.kt <<'EOF_6'
+          package com.autocaller
+
+          import android.app.*
+          import android.content.Context
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.*
+          import android.provider.CallLog
+          import android.telecom.TelecomManager
+          import android.telephony.TelephonyManager
+
+          /** Calls a number, and redials after each unanswered attempt until someone picks up. */
+          class RedialService : Service() {
+              private val h = Handler(Looper.getMainLooper())
+              private var number = ""
+              private var max = 20
+              private var gapSec = 20L
+              private var tries = 0
+              private var startedAt = 0L
+              private var inCall = false
+
+              override fun onBind(i: Intent?): IBinder? = null
+
+              override fun onStartCommand(i: Intent?, flags: Int, id: Int): Int {
+                  if (i?.action == "STOP") { finish("Stopped"); return START_NOT_STICKY }
+                  number = i?.getStringExtra("number") ?: return START_NOT_STICKY
+                  max = i.getIntExtra("max", 20)
+                  gapSec = i.getIntExtra("gap", 20).toLong()
+                  tries = 0
+                  startForeground(1, notif("Starting…", true))
+                  dial()
+                  return START_NOT_STICKY
+              }
+
+              private fun dial() {
+                  tries++
+                  inCall = false
+                  startedAt = System.currentTimeMillis()
+                  notify("Calling $number — attempt $tries of $max")
+                  try {
+                      getSystemService(TelecomManager::class.java)
+                          .placeCall(Uri.fromParts("tel", number, null), Bundle())
+                  } catch (e: SecurityException) { finish("Permission missing"); return }
+                  poll(0)
+              }
+
+              @Suppress("DEPRECATION")
+              private fun poll(sec: Int) {
+                  val state = getSystemService(TelephonyManager::class.java).callState
+                  if (state != TelephonyManager.CALL_STATE_IDLE) inCall = true
+                  when {
+                      inCall && state == TelephonyManager.CALL_STATE_IDLE -> afterCall()
+                      !inCall && sec > 20 -> afterCall()
+                      else -> h.postDelayed({ poll(sec + 1) }, 1000)
+                  }
+              }
+
+              private fun afterCall() {
+                  h.postDelayed({
+                      when {
+                          answered() -> finish("Answered ✔ — stopped redialing")
+                          tries >= max -> finish("No answer after $max attempts")
+                          else -> h.postDelayed({ dial() }, gapSec * 1000)
+                      }
+                  }, 2500) // let the call log update
+              }
+
+              private fun answered(): Boolean = try {
+                  contentResolver.query(
+                      CallLog.Calls.CONTENT_URI, arrayOf(CallLog.Calls.DURATION),
+                      "${CallLog.Calls.DATE} >= ? AND ${CallLog.Calls.TYPE} = ?",
+                      arrayOf((startedAt - 2000).toString(), CallLog.Calls.OUTGOING_TYPE.toString()),
+                      "${CallLog.Calls.DATE} DESC"
+                  )?.use { it.moveToFirst() && it.getLong(0) > 0 } ?: false
+              } catch (e: SecurityException) { false }
+
+              private fun finish(msg: String) {
+                  h.removeCallbacksAndMessages(null)
+                  stopForeground(STOP_FOREGROUND_REMOVE)
+                  getSystemService(NotificationManager::class.java).notify(2, notif(msg, false))
+                  stopSelf()
+              }
+
+              private fun notify(t: String) =
+                  getSystemService(NotificationManager::class.java).notify(1, notif(t, true))
+
+              private fun notif(text: String, ongoing: Boolean): Notification {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(NotificationChannel("ac", "Auto Caller", NotificationManager.IMPORTANCE_LOW))
+                  return Notification.Builder(this, "ac")
+                      .setSmallIcon(android.R.drawable.sym_action_call)
+                      .setContentTitle("Auto Caller").setContentText(text).setOngoing(ongoing).build()
+              }
+          }
+          EOF_6
+          mkdir -p app/src/main/java/com/autocaller
+          cat > app/src/main/java/com/autocaller/AnswerReceiver.kt <<'EOF_7'
+          package com.autocaller
+
+          import android.Manifest
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.telecom.TelecomManager
+          import android.telephony.TelephonyManager
+          import androidx.core.content.ContextCompat
+
+          /** Auto-accepts incoming calls when the toggle is on. */
+          class AnswerReceiver : BroadcastReceiver() {
+              override fun onReceive(c: Context, i: Intent) {
+                  if (i.getStringExtra(TelephonyManager.EXTRA_STATE) != TelephonyManager.EXTRA_STATE_RINGING) return
+                  if (!c.getSharedPreferences("cfg", 0).getBoolean("autoAnswer", false)) return
+                  if (ContextCompat.checkSelfPermission(c, Manifest.permission.ANSWER_PHONE_CALLS)
+                      == PackageManager.PERMISSION_GRANTED) {
+                      c.getSystemService(TelecomManager::class.java).acceptRingingCall()
+                  }
+              }
+          }
+          EOF_7
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - name: Accept Android licenses
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+      - name: Rename APK
+        run: cp app/build/outputs/apk/debug/app-debug.apk AutoCaller.apk
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.${{ github.run_number }}
+          name: Auto Caller v1.${{ github.run_number }}
+          files: AutoCaller.apk
+          
